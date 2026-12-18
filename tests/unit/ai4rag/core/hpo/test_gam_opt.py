@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from pygam.terms import FactorTerm
 
 from ai4rag.core.hpo.base_optimizer import FailedIterationError, OptimizationError
 from ai4rag.core.hpo.gam_opt import GAMOptimizer, GAMOptSettings
@@ -481,6 +482,77 @@ class TestGAMOptimizer:
         assert len(optimizer.evaluations) == 2
         assert objective_func.call_count == 1
         assert "Column 'category' falls back to spline: not all levels are present in training data." in caplog.text
+
+    @pytest.mark.parametrize(
+        "strategy, training_count, category_uses_spline",
+        [("random", 6, True), ("greedy", 2, True), ("greedy", 6, False)],
+    )
+    def test_numeric_splines_are_limited_without_changing_categorical_terms(
+        self, strategy, training_count, category_uses_spline
+    ):
+        """Limit integer and float splines while retaining categorical behavior."""
+        mock_space = MagicMock(spec=SearchSpace)
+        mock_space.combinations = [{"integer": i, "real": i / 10, "category": ("a", "b", "c")[i % 3]} for i in range(6)]
+        mock_space.max_combinations = len(mock_space.combinations)
+        optimizer = GAMOptimizer(
+            objective_function=MagicMock(return_value=0.5),
+            search_space=mock_space,
+            settings=GAMOptSettings(max_evals=6, warm_start_strategy=strategy),
+        )
+        optimizer._prepare_typed_encoder()
+        encoders = optimizer._typed_encoders_with_columns
+        training = mock_space.combinations[:training_count]
+        x_train = np.column_stack([enc.transform([row[col] for row in training]) for col, enc in encoders])
+
+        terms = optimizer._build_surrogate_terms(encoders, x_train)
+
+        assert terms[0].n_splines == 4
+        assert terms[1].n_splines == 4
+        assert isinstance(terms[2], FactorTerm) is not category_uses_spline
+        if category_uses_spline:
+            assert terms[2].n_splines == 20
+
+    def test_gam_fit_with_logged_numeric_search_space(self):
+        """Fit a real GAM and evaluate the remaining candidate from the SVD failure scenario."""
+        columns = (
+            "chunk_size",
+            "chunk_overlap",
+            "number_of_chunks",
+            "search_mode",
+            "ranker_strategy",
+            "ranker_k",
+            "ranker_alpha",
+        )
+        rows = [
+            (512, 32, 5, "hybrid", "weighted", 0, 0.5, 0.263),
+            (256, 32, 5, "hybrid", "weighted", 0, 0.5, 0.5943),
+            (512, 64, 3, "vector", "", 0, 1, 0.3451),
+            (256, 64, 10, "vector", "", 0, 1, 0.5149),
+            (128, 32, 10, "hybrid", "rrf", 60, 1, 0.3629),
+            (256, 64, 5, "hybrid", "rrf", 60, 1, 0.4522),
+            (256, 64, 5, "hybrid", "weighted", 0, 0.5, 0.4978),
+            (512, 64, 5, "hybrid", "weighted", 0, 0.5, 0.3656),
+            (256, 64, 10, "hybrid", "weighted", 0, 0.5, 0.4056),
+            (512, 64, 10, "hybrid", "weighted", 0, 0.5, 0.4375),
+        ]
+        mock_space = MagicMock(spec=SearchSpace)
+        mock_space.combinations = [dict(zip(columns, row[:-1])) for row in rows]
+        mock_space.max_combinations = len(mock_space.combinations)
+        objective = MagicMock(return_value=rows[-1][-1])
+        optimizer = GAMOptimizer(
+            objective_function=objective,
+            search_space=mock_space,
+            settings=GAMOptSettings(max_evals=10, warm_start_strategy="greedy"),
+        )
+        optimizer.evaluations = [
+            combination | {"score": row[-1]} for combination, row in zip(mock_space.combinations, rows[:-1])
+        ]
+        optimizer._evaluated_combinations = mock_space.combinations[:-1]
+
+        optimizer._run_iteration()
+
+        objective.assert_called_once_with(mock_space.combinations[-1])
+        assert optimizer.evaluations[-1]["score"] == rows[-1][-1]
 
     def test_search_successful(self, mock_search_space, mocker):
         """Test the search method with successful optimization."""

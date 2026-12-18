@@ -22,6 +22,8 @@ from ai4rag.search_space.src.search_space import SearchSpace
 
 __all__ = ["GAMOptSettings", "GAMOptimizer"]
 
+_NUMERIC_SPLINE_COUNT = 4
+
 
 def _is_finite_score(score: object) -> bool:
     """Return whether an optimization score is a finite numeric value."""
@@ -740,7 +742,15 @@ class GAMOptimizer(BaseOptimizer):
                 or not isinstance(enc.classes_[0], str)
                 or has_unseen_categorical_levels
             )
-            term = gam_s(i) if use_spline else gam_f(i)
+            if use_spline:
+                # Cubic splines need at least four basis functions. Numeric search
+                # spaces are often small, so use the minimum to keep the fit compact.
+                if np.issubdtype(enc.classes_.dtype, np.number):
+                    term = gam_s(i, n_splines=_NUMERIC_SPLINE_COUNT)
+                else:
+                    term = gam_s(i)
+            else:
+                term = gam_f(i)
             terms = term if terms is None else terms + term
         return terms
 
@@ -765,10 +775,10 @@ class GAMOptimizer(BaseOptimizer):
         Run single optimization iteration using typed LinearGAM terms.
 
         String-typed columns receive f() (factor) terms; numeric columns receive
-        s() (spline) terms. Random warm starts and sparse categorical training
-        data use s() so a category absent from the sample remains in-domain
-        during prediction. Constant columns are excluded. Dict-valued model
-        columns are serialized to model_id strings before encoding.
+        s() (spline) terms with four basis functions. Random warm starts and sparse
+        categorical training data use s() so a category absent from the sample
+        remains in-domain during prediction. Constant columns are excluded.
+        Dict-valued model columns are serialized to model_id strings before encoding.
         """
         self._prepare_typed_encoder()
         encoders = self._typed_encoders_with_columns
